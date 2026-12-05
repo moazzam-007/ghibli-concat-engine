@@ -12,5 +12,7 @@ jobs/
 tmp/
 *.mp4
 *.m4a
+*.html
+.nojekyll
 *service-account*.json
 credentials*.json
