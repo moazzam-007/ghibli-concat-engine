@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+/tmp/
+jobs/
+*.mp4
+*.m4a
+*.jpg
+*.png
+*service-account*.json
+credentials*.json
+.DS_Store
+.pytest_cache/
