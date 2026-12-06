@@ -14,6 +14,8 @@ services:
         value: "false"
       - key: JOBS_DIR
         value: /tmp/ghibli_jobs
+      - key: WASIYYAH_JOBS_DIR
+        value: /tmp/wasiyyah_jobs
       - key: JOB_TTL_SECONDS
         value: "1800"
       - key: FFMPEG_TIMEOUT_SECONDS
@@ -24,6 +26,8 @@ services:
         value: "500"
       - key: LONG_FORM_MIN_SECONDS
         value: "120"
+      - key: WASIYYAH_MIN_SECONDS
+        value: "60"
       - key: DOWNLOAD_STALE_SECONDS
         value: "600"
       - key: API_SECRET_KEY

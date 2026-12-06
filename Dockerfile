@@ -8,8 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 appuser \
-    && mkdir -p /tmp/ghibli_jobs \
-    && chown -R appuser:appuser /tmp/ghibli_jobs
+    && mkdir -p /tmp/ghibli_jobs /tmp/wasiyyah_jobs \
+    && chown -R appuser:appuser /tmp/ghibli_jobs /tmp/wasiyyah_jobs
 
 WORKDIR /app
 

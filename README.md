@@ -1,15 +1,23 @@
-# Ghibli Concat Engine (Merge-Only Render Service v3.2)
+# Ghibli & Wasiyyah Concat Engine (Merge-Only Render Service v3.3)
 
-Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (512 MB RAM)** — **n8n** handles Google Drive, Telegram, and YouTube, while **Render** validates and stream-merges `clip_001.mp4...` + `audio_master.m4a` into `final.mp4`.
+Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (512 MB RAM)** — **n8n** handles Google Drive, Telegram, and YouTube, while **Render** validates and stream-merges video/audio parts in isolated namespaces (`ghibli` and `wasiyyah`).
 
 ## Endpoints
 
-1. `GET /health` — Render wakeup / healthcheck (`status: ok` or `503 degraded` if FFmpeg missing)
+### Ghibli Channel (`/api/jobs/...`)
+1. `GET /health` — Render wakeup / healthcheck (`status: ok`, `ghibli_active`, `wasiyyah_active`, or `503 degraded` if FFmpeg missing)
 2. `POST /api/jobs/{job_id}/upload-part?filename=clip_001.mp4` *(Header: `X-API-Key`, raw binary body)* — Auth-first disk stream for `clip_001.mp4..clip_9999.mp4` or `audio_master.m4a` (max `MAX_PART_MB`, default 50 MB)
 3. `POST /api/jobs/{job_id}/merge` *(Header: `X-API-Key`, JSON `{video_type, expected_clips, require_audio}`)* — Validates clip sequence, `ffprobe` stream compatibility (including `time_base`), audio/video duration match, runs `ffmpeg -c copy`, and returns `download_url`, `size_bytes`, `duration_seconds`, `sha256` (idempotent when retry params match; `409` if changed)
 4. `GET /api/status/{job_id}` *(Header: `X-API-Key`)* — Poll job status (`uploading`, `merging`, `completed`, `failed`)
 5. `GET /api/download/{job_id}/video` *(Header: `X-API-Key`)* — Streams `final.mp4` back to n8n
 6. `DELETE /api/jobs/{job_id}` *(Header: `X-API-Key`)* — Cleans `/tmp` (`409` if merge/upload/download active)
+
+### Wasiyyah Channel (`/api/wasiyyah/...`)
+1. `POST /api/wasiyyah/jobs/{job_id}/upload-part?filename=clip_001.mp4` — Isolated `/tmp/wasiyyah_jobs` disk stream accepting `clip_001.mp4..clip_9999.mp4` (muxed video+audio chunks), optional `audio_001.m4a..audio_9999.m4a`, or `audio_master.m4a`
+2. `POST /api/wasiyyah/jobs/{job_id}/merge` *(JSON `{expected_clips, require_audio, require_1080p, min_duration_seconds}`)* — Losslessly merges muxed 1080p clips (or concatenates split audio parts + video clips), verifies stream compatibility & duration (`>= WASIYYAH_MIN_SECONDS`, default `60s`), and returns `/api/wasiyyah/download/{job_id}/video`
+3. `GET /api/wasiyyah/status/{job_id}` — Poll Wasiyyah job status
+4. `GET /api/wasiyyah/download/{job_id}/video` — Streams final Wasiyyah MP4 back to n8n
+5. `DELETE /api/wasiyyah/jobs/{job_id}` — Cleans `/tmp/wasiyyah_jobs/{job_id}`
 
 ## Required Drive Input Schemas
 
@@ -24,12 +32,11 @@ Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (51
 1. Push `ghibli-concat-engine` to GitHub and deploy via **New -> Blueprint** on Render.com (Free plan).
 2. Set **`API_SECRET_KEY`** (`>= 32` chars, non-placeholder — app fails fast at startup otherwise).
 3. On **Oracle n8n**, set **`N8N_DEFAULT_BINARY_DATA_MODE=filesystem`** so 85–120 MB Long-Form MP4 downloads stream on disk without exhausting RAM.
-4. Import BOTH n8n workflows:
-   - `ghibli_youtube_automation_workflow.json` (Main daily upload pipeline)
-   - `ghibli_thumbnail_flow.json` (Dedicated Long-Form thumbnail uploader triggered via webhook after a 15-min processing wait)
-5. In the Main workflow:
-   - Create a **Header Auth** credential (`Name: X-API-Key`, `Value: <API_SECRET_KEY>`) and attach it to the Render HTTP nodes.
-   - Assign Drive, Telegram, and YouTube credentials.
-   - Set **`Config`** (`render_base_url`, `thumbnail_webhook_url`, `telegram_chat_id`, `dry_run`) AND set `chatId` inside **`Telegram - Global Error Alert`**.
-   - In **Workflow Settings -> Error Workflow**, select this workflow itself so `Error Trigger` fires on failures.
-6. Activate `ghibli_thumbnail_flow.json` first so its production webhook URL is live, then activate the main workflow.
+4. Import n8n workflows:
+   - Ghibli: `ghibli_youtube_automation_workflow.json` + `ghibli_thumbnail_flow.json`
+   - Wasiyyah: `wasiyyah_transcript_intake_workflow.json` + `wasiyyah_youtube_automation_workflow.json` + `wasiyyah_thumbnail_flow.json`
+5. In ALL workflows after import:
+   - Open **Workflow Settings -> Error Workflow** and select **the workflow itself** (otherwise `Error Trigger -> Telegram` will never fire!).
+   - Assign Google Drive, Telegram, and channel-specific YouTube OAuth credentials.
+   - For Render `X-API-Key`, set `render_api_key` in **`Config`** (or bind a shared **Header Auth** credential across Render HTTP nodes).
+   - Activate webhook flows (`ghibli_thumbnail_flow.json`, `wasiyyah_thumbnail_flow.json`) BEFORE activating the main scheduled pipelines.
