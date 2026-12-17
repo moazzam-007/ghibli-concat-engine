@@ -1,11 +1,11 @@
-# Ghibli & Wasiyyah Concat Engine (Merge-Only Render Service v3.3)
+# Multi-Channel Concat Engine (Merge-Only Render Service v3.4)
 
-Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (512 MB RAM)** — **n8n** handles Google Drive, Telegram, and YouTube, while **Render** validates and stream-merges video/audio parts in isolated namespaces (`ghibli` and `wasiyyah`).
+Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (512 MB RAM)** — **n8n** handles Google Drive, Telegram, YouTube, and Buffer, while **Render** validates and stream-merges video/audio parts in isolated namespaces (`ghibli`, `wasiyyah`, and `alhaqq`).
 
 ## Endpoints
 
 ### Ghibli Channel (`/api/jobs/...`)
-1. `GET /health` — Render wakeup / healthcheck (`status: ok`, `ghibli_active`, `wasiyyah_active`, or `503 degraded` if FFmpeg missing)
+1. `GET /health` — Render wakeup / healthcheck (`status: ok`, `ghibli_active`, `wasiyyah_active`, `alhaqq_active`, or `503 degraded` if FFmpeg missing)
 2. `POST /api/jobs/{job_id}/upload-part?filename=clip_001.mp4` *(Header: `X-API-Key`, raw binary body)* — Auth-first disk stream for `clip_001.mp4..clip_9999.mp4` or `audio_master.m4a` (max `MAX_PART_MB`, default 50 MB)
 3. `POST /api/jobs/{job_id}/merge` *(Header: `X-API-Key`, JSON `{video_type, expected_clips, require_audio}`)* — Validates clip sequence, `ffprobe` stream compatibility (including `time_base`), audio/video duration match, runs `ffmpeg -c copy`, and returns `download_url`, `size_bytes`, `duration_seconds`, `sha256` (idempotent when retry params match; `409` if changed)
 4. `GET /api/status/{job_id}` *(Header: `X-API-Key`)* — Poll job status (`uploading`, `merging`, `completed`, `failed`)
@@ -18,6 +18,13 @@ Minimal, production-hardened FastAPI + FFmpeg service for **Render Free Tier (51
 3. `GET /api/wasiyyah/status/{job_id}` — Poll Wasiyyah job status
 4. `GET /api/wasiyyah/download/{job_id}/video` — Streams final Wasiyyah MP4 back to n8n
 5. `DELETE /api/wasiyyah/jobs/{job_id}` — Cleans `/tmp/wasiyyah_jobs/{job_id}`
+
+### Al Haqq Facebook Channel (`/api/alhaqq/...`)
+1. `POST /api/alhaqq/jobs/{job_id}/upload-part?filename=clip_001.mp4` — Isolated `/tmp/alhaqq_jobs` disk stream accepting `clip_001.mp4..clip_9999.mp4`, optional `audio_001.m4a..audio_9999.m4a`, or `audio_master.m4a`
+2. `POST /api/alhaqq/jobs/{job_id}/merge` *(JSON `{expected_clips, require_audio, orientation, require_1080p, min_duration_seconds, max_duration_seconds}`)* — Losslessly merges vertical (`1080x1920` default) or landscape (`1920x1080`) muxed clips without a 180s short duration cap (`>= ALHAQQ_MIN_SECONDS`, default `60s`), and returns `/api/alhaqq/download/{job_id}/video`
+3. `GET /api/alhaqq/status/{job_id}` — Poll Al Haqq job status
+4. `GET /api/alhaqq/download/{job_id}/video` — Streams final Al Haqq MP4 back to n8n
+5. `DELETE /api/alhaqq/jobs/{job_id}` — Cleans `/tmp/alhaqq_jobs/{job_id}`
 
 ## Required Drive Input Schemas
 

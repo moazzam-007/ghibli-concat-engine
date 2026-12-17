@@ -16,6 +16,8 @@ services:
         value: /tmp/ghibli_jobs
       - key: WASIYYAH_JOBS_DIR
         value: /tmp/wasiyyah_jobs
+      - key: ALHAQQ_JOBS_DIR
+        value: /tmp/alhaqq_jobs
       - key: JOB_TTL_SECONDS
         value: "1800"
       - key: FFMPEG_TIMEOUT_SECONDS
@@ -27,6 +29,8 @@ services:
       - key: LONG_FORM_MIN_SECONDS
         value: "120"
       - key: WASIYYAH_MIN_SECONDS
+        value: "60"
+      - key: ALHAQQ_MIN_SECONDS
         value: "60"
       - key: DOWNLOAD_STALE_SECONDS
         value: "600"

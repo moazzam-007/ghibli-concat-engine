@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -45,11 +45,22 @@ PLACEHOLDER_SECRETS = {
     "replace-with-a-32-plus-char-random-secret-key",
 }
 
+def _resolve_jobs_dir(env_name: str, default: str) -> Path:
+    val = (os.getenv(env_name) or "").strip() or default
+    if val in {".", "./", "..", "/"}:
+        raise RuntimeError(f"{env_name} must point to a dedicated jobs directory, got {val!r}.")
+    return Path(val)
+
+
 API_SECRET_KEY = os.getenv("API_SECRET_KEY", "").strip()
-JOBS_DIR = Path(os.getenv("JOBS_DIR", "/tmp/ghibli_jobs"))
-WASIYYAH_JOBS_DIR = Path(os.getenv("WASIYYAH_JOBS_DIR", "/tmp/wasiyyah_jobs"))
+JOBS_DIR = _resolve_jobs_dir("JOBS_DIR", "/tmp/ghibli_jobs")
+WASIYYAH_JOBS_DIR = _resolve_jobs_dir("WASIYYAH_JOBS_DIR", "/tmp/wasiyyah_jobs")
+ALHAQQ_JOBS_DIR = _resolve_jobs_dir("ALHAQQ_JOBS_DIR", "/tmp/alhaqq_jobs")
+if len({JOBS_DIR.resolve(), WASIYYAH_JOBS_DIR.resolve(), ALHAQQ_JOBS_DIR.resolve()}) != 3:
+    raise RuntimeError("JOBS_DIR, WASIYYAH_JOBS_DIR, and ALHAQQ_JOBS_DIR must be distinct directories.")
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 WASIYYAH_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+ALHAQQ_JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "1800"))
 FFMPEG_TIMEOUT_SECONDS = int(os.getenv("FFMPEG_TIMEOUT_SECONDS", "180"))
@@ -57,6 +68,7 @@ MAX_PART_BYTES = max(1, int(os.getenv("MAX_PART_MB", "50"))) * 1024 * 1024
 MAX_JOB_BYTES = max(10, int(os.getenv("MAX_JOB_MB", "500"))) * 1024 * 1024
 LONG_FORM_MIN_SECONDS = float(os.getenv("LONG_FORM_MIN_SECONDS", "120"))
 WASIYYAH_MIN_SECONDS = float(os.getenv("WASIYYAH_MIN_SECONDS", "60"))
+ALHAQQ_MIN_SECONDS = float(os.getenv("ALHAQQ_MIN_SECONDS", "60"))
 DOWNLOAD_STALE_SECONDS = int(os.getenv("DOWNLOAD_STALE_SECONDS", "600"))
 ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").lower() == "true"
 
@@ -68,6 +80,7 @@ MERGE_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
 JOBS: Dict[str, Dict[str, Any]] = {}
 WASIYYAH_JOBS: Dict[str, Dict[str, Any]] = {}
+ALHAQQ_JOBS: Dict[str, Dict[str, Any]] = {}
 STOP_EVENT = threading.Event()
 
 NAMESPACES: Dict[str, Dict[str, Any]] = {
@@ -81,6 +94,12 @@ NAMESPACES: Dict[str, Dict[str, Any]] = {
         "jobs_dir": WASIYYAH_JOBS_DIR,
         "jobs": WASIYYAH_JOBS,
         "download_prefix": "/api/wasiyyah/download",
+        "allow_audio_parts": True,
+    },
+    "alhaqq": {
+        "jobs_dir": ALHAQQ_JOBS_DIR,
+        "jobs": ALHAQQ_JOBS,
+        "download_prefix": "/api/alhaqq/download",
         "allow_audio_parts": True,
     },
 }
@@ -221,8 +240,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Ghibli & Wasiyyah Concat Engine (Merge-Only)",
-    version="3.3.0",
+    title="Multi-Channel Concat Engine (Merge-Only)",
+    version="3.4.0",
     lifespan=lifespan,
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
@@ -241,6 +260,25 @@ class WasiyyahMergeRequest(BaseModel):
     require_audio: bool = True
     require_1080p: bool = True
     min_duration_seconds: Optional[float] = Field(None, ge=10.0, le=1800.0)
+
+
+class AlHaqqMergeRequest(BaseModel):
+    expected_clips: Optional[int] = Field(None, ge=1, le=200)
+    require_audio: bool = True
+    orientation: Literal["portrait", "landscape", "any"] = "portrait"
+    require_1080p: bool = True
+    min_duration_seconds: Optional[float] = Field(None, ge=10.0, le=1800.0)
+    max_duration_seconds: Optional[float] = Field(None, ge=10.0, le=1800.0)
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self) -> "AlHaqqMergeRequest":
+        if (
+            self.min_duration_seconds is not None
+            and self.max_duration_seconds is not None
+            and self.max_duration_seconds < self.min_duration_seconds
+        ):
+            raise ValueError("max_duration_seconds cannot be less than min_duration_seconds.")
+        return self
 
 
 def _probe_media(path: Path) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -279,24 +317,21 @@ async def health():
     ffmpeg_ok = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
     with JOBS_LOCK:
         now = time.time()
-        ghibli_active = sum(
-            1
-            for j in JOBS.values()
-            if j.get("status") in {"uploading", "merging"}
-            or _prune_stale_tokens(j, "upload_tokens", now) > 0
-        )
-        wasiyyah_active = sum(
-            1
-            for j in WASIYYAH_JOBS.values()
-            if j.get("status") in {"uploading", "merging"}
-            or _prune_stale_tokens(j, "upload_tokens", now) > 0
-        )
+        per_ns_active: Dict[str, int] = {}
+        for ns_key, ns_cfg in NAMESPACES.items():
+            per_ns_active[ns_key] = sum(
+                1
+                for j in ns_cfg["jobs"].values()
+                if j.get("status") in {"uploading", "merging"}
+                or _prune_stale_tokens(j, "upload_tokens", now) > 0
+            )
     payload = {
         "status": "ok" if ffmpeg_ok else "degraded",
         "ffmpeg_ok": ffmpeg_ok,
-        "active_jobs": ghibli_active + wasiyyah_active,
-        "ghibli_active": ghibli_active,
-        "wasiyyah_active": wasiyyah_active,
+        "active_jobs": sum(per_ns_active.values()),
+        "ghibli_active": per_ns_active["ghibli"],
+        "wasiyyah_active": per_ns_active["wasiyyah"],
+        "alhaqq_active": per_ns_active["alhaqq"],
         "namespaces": list(NAMESPACES.keys()),
     }
     if not ffmpeg_ok:
@@ -423,6 +458,16 @@ async def wasiyyah_upload_part(
     return await _upload_part_impl("wasiyyah", job_id, request, filename)
 
 
+@app.post("/api/alhaqq/jobs/{job_id}/upload-part")
+async def alhaqq_upload_part(
+    job_id: str,
+    request: Request,
+    filename: str = Query(..., description="clip_001.mp4..clip_9999.mp4, audio_001.m4a..audio_9999.m4a, or audio_master.m4a"),
+    _auth: bool = Depends(verify_api_key),
+):
+    return await _upload_part_impl("alhaqq", job_id, request, filename)
+
+
 def _concat_audio_parts(job_dir: Path, audio_entries: List[Tuple[int, Path]], audio_path: Path) -> None:
     """Losslessly join split audio_NNN.m4a parts into audio_master.m4a after stream validation."""
     indices = [idx for idx, _ in audio_entries]
@@ -477,7 +522,7 @@ def _concat_audio_parts(job_dir: Path, audio_entries: List[Tuple[int, Path]], au
 def _merge_job_sync(
     ns_name: str,
     job_id: str,
-    req: Union[MergeRequest, WasiyyahMergeRequest],
+    req: Union[MergeRequest, WasiyyahMergeRequest, AlHaqqMergeRequest],
 ) -> Dict[str, Any]:
     ns = NAMESPACES[ns_name]
     jobs_dir: Path = ns["jobs_dir"]
@@ -556,10 +601,13 @@ def _merge_job_sync(
             if _prune_stale_tokens(job, "upload_tokens", now_lock) > 0:
                 raise HTTPException(status_code=409, detail="Part upload is currently in progress.")
             job["status"] = "merging"
+            job.pop("error", None)
             job["updated_at"] = now_lock
 
         if not clip_entries:
             raise HTTPException(status_code=400, detail="No clip_NNN.mp4 files uploaded for this job.")
+        if len(clip_entries) > 200:
+            raise HTTPException(status_code=422, detail=f"Too many clips ({len(clip_entries)} > 200 max).")
 
         indices = [idx for idx, _ in clip_entries]
         if len(set(indices)) != len(indices):
@@ -731,6 +779,32 @@ def _merge_job_sync(
                         status_code=422,
                         detail=f"Long-Form duration {out_dur:.1f}s is below {LONG_FORM_MIN_SECONDS}s minimum.",
                     )
+        elif isinstance(req, AlHaqqMergeRequest):
+            if req.orientation == "portrait":
+                if out_w <= 0 or out_h <= out_w:
+                    raise HTTPException(status_code=422, detail=f"Invalid AlHaqq portrait dimensions ({out_w}x{out_h}).")
+                if req.require_1080p and (out_w != 1080 or out_h != 1920):
+                    raise HTTPException(status_code=422, detail=f"Expected 1080x1920 for AlHaqq portrait, got {out_w}x{out_h}.")
+            elif req.orientation == "landscape":
+                if out_h <= 0 or out_w <= out_h:
+                    raise HTTPException(status_code=422, detail=f"Invalid AlHaqq landscape dimensions ({out_w}x{out_h}).")
+                if req.require_1080p and (out_w != 1920 or out_h != 1080):
+                    raise HTTPException(status_code=422, detail=f"Expected 1920x1080 for AlHaqq landscape, got {out_w}x{out_h}.")
+            else:
+                if req.require_1080p and (out_w, out_h) not in {(1080, 1920), (1920, 1080)}:
+                    raise HTTPException(status_code=422, detail=f"Expected 1080x1920 or 1920x1080 for AlHaqq, got {out_w}x{out_h}.")
+            effective_dur = min(out_dur, float(out_v.get("duration") or out_dur)) if out_v else out_dur
+            min_dur = req.min_duration_seconds if req.min_duration_seconds is not None else ALHAQQ_MIN_SECONDS
+            if effective_dur < min_dur:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"AlHaqq video duration {effective_dur:.1f}s is below {min_dur:.1f}s minimum.",
+                )
+            if req.max_duration_seconds is not None and out_dur > req.max_duration_seconds:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"AlHaqq duration {out_dur:.1f}s exceeds {req.max_duration_seconds:.1f}s maximum.",
+                )
         else:
             if out_w <= out_h:
                 raise HTTPException(status_code=422, detail=f"Invalid Wasiyyah orientation ({out_w}x{out_h}).")
@@ -771,6 +845,7 @@ def _merge_job_sync(
         }
         with JOBS_LOCK:
             jobs_store[job_id].update(result)
+            jobs_store[job_id].pop("error", None)
             jobs_store[job_id]["updated_at"] = time.time()
 
         logger.info("[%s/%s] Merge completed: %s MB (%ss)", ns_name, job_id, result["size_mb"], result["duration_seconds"])
@@ -815,6 +890,18 @@ async def wasiyyah_merge_job(job_id: str, request: Request, _auth: bool = Depend
     return await run_in_threadpool(_merge_job_sync, "wasiyyah", job_id, req)
 
 
+@app.post("/api/alhaqq/jobs/{job_id}/merge")
+async def alhaqq_merge_job(job_id: str, request: Request, _auth: bool = Depends(verify_api_key)):
+    """Auth-first Al Haqq merge endpoint: concatenates portrait/landscape 1080p muxed clips without 180s short cap."""
+    _validate_job_id(job_id)
+    try:
+        raw_body = await request.json()
+        req = AlHaqqMergeRequest.model_validate(raw_body)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid AlHaqq merge payload: {exc}") from exc
+    return await run_in_threadpool(_merge_job_sync, "alhaqq", job_id, req)
+
+
 async def _job_status_impl(ns_name: str, job_id: str) -> Dict[str, Any]:
     _validate_job_id(job_id)
     ns = NAMESPACES[ns_name]
@@ -853,6 +940,11 @@ async def job_status(job_id: str, _auth: bool = Depends(verify_api_key)):
 @app.get("/api/wasiyyah/status/{job_id}")
 async def wasiyyah_job_status(job_id: str, _auth: bool = Depends(verify_api_key)):
     return await _job_status_impl("wasiyyah", job_id)
+
+
+@app.get("/api/alhaqq/status/{job_id}")
+async def alhaqq_job_status(job_id: str, _auth: bool = Depends(verify_api_key)):
+    return await _job_status_impl("alhaqq", job_id)
 
 
 def _release_download(ns_name: str, job_id: str, token: str) -> None:
@@ -906,6 +998,11 @@ def wasiyyah_download_video(job_id: str, _auth: bool = Depends(verify_api_key)):
     return _download_video_impl("wasiyyah", job_id)
 
 
+@app.get("/api/alhaqq/download/{job_id}/video")
+def alhaqq_download_video(job_id: str, _auth: bool = Depends(verify_api_key)):
+    return _download_video_impl("alhaqq", job_id)
+
+
 def _delete_job_impl(ns_name: str, job_id: str) -> Dict[str, Any]:
     _validate_job_id(job_id)
     ns = NAMESPACES[ns_name]
@@ -936,3 +1033,8 @@ def delete_job(job_id: str, _auth: bool = Depends(verify_api_key)):
 @app.delete("/api/wasiyyah/jobs/{job_id}")
 def wasiyyah_delete_job(job_id: str, _auth: bool = Depends(verify_api_key)):
     return _delete_job_impl("wasiyyah", job_id)
+
+
+@app.delete("/api/alhaqq/jobs/{job_id}")
+def alhaqq_delete_job(job_id: str, _auth: bool = Depends(verify_api_key)):
+    return _delete_job_impl("alhaqq", job_id)
