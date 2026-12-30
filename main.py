@@ -1038,3 +1038,27 @@ def wasiyyah_delete_job(job_id: str, _auth: bool = Depends(verify_api_key)):
 @app.delete("/api/alhaqq/jobs/{job_id}")
 def alhaqq_delete_job(job_id: str, _auth: bool = Depends(verify_api_key)):
     return _delete_job_impl("alhaqq", job_id)
+
+
+# Stick Sir isolated API namespace (additive only; zero edits to existing routes or logic)
+from sticksir_routes import build_sticksir_router as _build_sticksir_router
+
+app.include_router(
+    _build_sticksir_router(
+        verify_api_key=verify_api_key,
+        merge_lock=MERGE_LOCK,
+        jobs_lock=JOBS_LOCK,
+        resolve_jobs_dir=_resolve_jobs_dir,
+        validate_job_id=_validate_job_id,
+        validate_part_filename=_validate_part_filename,
+        probe_media=_probe_media,
+        compute_sha256=_compute_sha256,
+        prune_stale_tokens=_prune_stale_tokens,
+        new_job_record=_new_job_record,
+        retire_dir_safely=_retire_dir_safely,
+        clip_pattern=CLIP_PATTERN,
+        audio_part_pattern=AUDIO_PART_PATTERN,
+        download_stale_seconds=DOWNLOAD_STALE_SECONDS,
+        other_jobs_dirs=(JOBS_DIR, WASIYYAH_JOBS_DIR, ALHAQQ_JOBS_DIR),
+    )
+)
